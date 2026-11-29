@@ -78,29 +78,55 @@ internal static class Program
             var progress = new InlineProgress<DownloadStatus>();
 
             Console.WriteLine("Testando playlist MP3 a 256 kbps…");
+            var completedDuringDownload = new List<DownloadResult>();
             var mp3Batch = await service.DownloadAsync(
                 new DownloadRequest(new Uri("https://smoke.test/playlist-mp3"), destination, DownloadFormat.Mp3, 256),
-                tools, progress, CancellationToken.None);
+                tools, progress, CancellationToken.None,
+                result =>
+                {
+                    Assert(File.Exists(result.FilePath), "Cada arquivo concluído deve ser colocado no destino antes da próxima faixa.");
+                    if (completedDuringDownload.Count == 0)
+                    {
+                        var nextTrack = Path.Combine(Path.GetDirectoryName(result.FilePath)!, "02 - Outra faixa.mp3");
+                        Assert(!File.Exists(nextTrack), "A primeira faixa deve ser registrada antes de a segunda terminar.");
+                    }
+                    completedDuringDownload.Add(result);
+                    return Task.CompletedTask;
+                });
             var mp3Results = mp3Batch.Files;
             Assert(mp3Results.Count == 2, "A playlist MP3 simulada deveria produzir dois arquivos.");
+            Assert(completedDuringDownload.Count == 2,
+                $"Cada faixa deve ser notificada assim que termina. Notificadas: {string.Join(" | ", completedDuringDownload.Select(result => result.Title))}");
             Assert(mp3Results.All(result => result.FilePath.Contains("Playlist de teste", StringComparison.Ordinal)), "Os itens MP3 devem ficar na pasta da playlist.");
             var mp3Rate = await ProbeBitrateAsync(_ffprobe, mp3Results[0].FilePath, audio: true);
             Assert(Math.Abs(mp3Rate - 256000) < 20000, $"Bitrate MP3 fora do esperado: {mp3Rate} bps.");
             Assert(progress.Items.Any(status => status.Message?.Contains("item 1/2", StringComparison.OrdinalIgnoreCase) == true),
                 "O progresso deve informar o item atual e o total da playlist.");
-            Assert(progress.Items.Any(status => status.Message?.Contains("Download recebido: 2/2 itens", StringComparison.OrdinalIgnoreCase) == true),
-                "O progresso deve informar quantos itens já foram carregados. Mensagens: " +
+            Assert(progress.Items.Any(status => status.Message?.Contains("Baixando item 1/2", StringComparison.OrdinalIgnoreCase) == true),
+                "O status deve indicar que o item atual está sendo baixado.");
+            Assert(progress.Items.Any(status => status.Message?.Contains("01 - Faixa teste", StringComparison.OrdinalIgnoreCase) == true),
+                "O status deve mostrar o nome da faixa atual.");
+            Assert(progress.Items.Any(status => status.Message?.Contains("Downloads concluídos: 2/2", StringComparison.OrdinalIgnoreCase) == true),
+                "O progresso deve informar quantos itens já foram concluídos. Mensagens: " +
                 string.Join(" | ", progress.Items.Select(status => status.Message).Where(message => message is not null)));
             Assert(progress.Items.Any(status => status.Stage == DownloadStage.Converting),
                 "O progresso deve indicar a etapa de conversão de áudio.");
 
             Console.WriteLine("Testando playlist MP4 a 320p…");
             progress.Clear();
+            var completedVideosDuringDownload = new List<DownloadResult>();
             var mp4Batch = await service.DownloadAsync(
                 new DownloadRequest(new Uri("https://smoke.test/playlist-mp4"), destination, DownloadFormat.Mp4, 192, 320),
-                tools, progress, CancellationToken.None);
+                tools, progress, CancellationToken.None,
+                result =>
+                {
+                    Assert(File.Exists(result.FilePath), "Cada vídeo convertido deve entrar no histórico antes da próxima conversão.");
+                    completedVideosDuringDownload.Add(result);
+                    return Task.CompletedTask;
+                });
             var mp4Results = mp4Batch.Files;
             Assert(mp4Results.Count == 2, "A playlist MP4 simulada deveria produzir dois arquivos.");
+            Assert(completedVideosDuringDownload.Count == 2, "Cada vídeo convertido deve ser notificado separadamente.");
             Assert(mp4Results.All(result => result.FilePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)), "A saída de vídeo precisa usar MP4.");
             Assert(mp4Results.All(result => result.FilePath.Contains("Playlist de teste", StringComparison.Ordinal)), "Os itens MP4 devem ficar na pasta da playlist.");
             var codec = await ProbeVideoCodecAsync(_ffprobe, mp4Results[0].FilePath);
@@ -111,10 +137,17 @@ internal static class Program
             Console.WriteLine("Testando conclusão parcial de playlist…");
             var partialDestination = Path.Combine(testRoot, "partial");
             Directory.CreateDirectory(partialDestination);
+            var failuresReportedDuringDownload = new List<DownloadFailure>();
             var partialBatch = await service.DownloadAsync(
                 new DownloadRequest(new Uri("https://smoke.test/partial"), partialDestination, DownloadFormat.Mp3, 192),
-                tools, progress, CancellationToken.None);
+                tools, progress, CancellationToken.None,
+                onItemFailed: failure =>
+                {
+                    failuresReportedDuringDownload.Add(failure);
+                    return Task.CompletedTask;
+                });
             Assert(partialBatch.WasPartial && partialBatch.Files.Count == 1, "Arquivos concluídos devem ser preservados quando outro item da playlist falha.");
+            Assert(failuresReportedDuringDownload.Count == 1, "Uma faixa com falha deve ser reportada antes de o lote terminar.");
             Assert(partialBatch.Failures.Count == 1 &&
                    partialBatch.Failures[0].Title.Contains("Outra faixa", StringComparison.OrdinalIgnoreCase) &&
                    partialBatch.Failures[0].Reason.Contains("indisponivel", StringComparison.OrdinalIgnoreCase),
@@ -151,8 +184,8 @@ internal static class Program
                    totalFailure.Failures.All(failure => failure.Reason.Contains("indisponivel", StringComparison.OrdinalIgnoreCase)),
                 "Uma playlist totalmente malsucedida deve preservar o motivo de cada item para a nova aba.");
             await failureStore.AddAsync(totalFailure.Failures);
-            Assert((await failureStore.ReadAsync()).Count == 3,
-                "O registro persistente deve incluir as falhas parciais e os itens totalmente malsucedidos.");
+            Assert((await failureStore.ReadAsync()).Count == 2,
+                "O registro persistente deve incluir as falhas de cada item totalmente malsucedido.");
 
             Console.WriteLine("Testando proteção contra sobrescrita…");
             var originalHash = await FileHashAsync(mp3Results[0].FilePath);
@@ -280,9 +313,9 @@ internal static class Program
             var names = new[] { "01 - Faixa teste.mp3", "02 - Outra faixa.mp3" };
             for (var index = 0; index < names.Length; index++)
             {
-                Console.WriteLine($"[download] Downloading item {index + 1} of {names.Length}");
+                Console.Error.WriteLine($"[download] Downloading item {index + 1} of {names.Length}");
                 var output = Path.Combine(playlistDirectory, names[index]);
-                Console.Error.WriteLine($"[download] Destination: {output}");
+                Console.Error.WriteLine($"[ExtractAudio] Destination: {output}");
                 if (failAll || partial && index == 1)
                 {
                     Console.Error.WriteLine($"ERROR: O item {index + 1} esta indisponivel nesta origem.");
@@ -300,7 +333,7 @@ internal static class Program
             var names = new[] { "01 - Vídeo teste.mkv", "02 - Outro vídeo.mkv" };
             for (var index = 0; index < names.Length; index++)
             {
-                Console.WriteLine($"[download] Downloading item {index + 1} of {names.Length}");
+                Console.Error.WriteLine($"[download] Downloading item {index + 1} of {names.Length}");
                 var output = Path.Combine(playlistDirectory, names[index]);
                 Console.Error.WriteLine($"[download] Destination: {output}");
                 File.Copy(videoSource, output);

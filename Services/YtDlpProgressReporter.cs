@@ -11,7 +11,7 @@ internal sealed class YtDlpProgressReporter(
 {
     private static readonly Regex PercentRegex = new(@"\[download\]\s+(\d+(?:\.\d+)?)%", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex ItemRegex = new(@"Downloading item\s+(\d+)\s+of\s+(\d+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    private static readonly Regex DestinationRegex = new(@"^\[(?:download|ExtractAudio)\]\s+Destination:\s*(.+)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex DestinationRegex = new(@"^\[(?<stage>download|ExtractAudio)\]\s+Destination:\s*(?<path>.+)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private readonly object _gate = new();
     private readonly List<DownloadFailure> _failures = [];
     private readonly HashSet<int> _failedItems = [];
@@ -45,14 +45,18 @@ internal sealed class YtDlpProgressReporter(
                 }
                 _currentItem = nextItem;
                 _totalItems = int.Parse(itemMatch.Groups[2].Value, CultureInfo.InvariantCulture);
+                _currentTitle = null;
                 ReportCurrentItem();
             }
 
             var destinationMatch = DestinationRegex.Match(line);
             if (destinationMatch.Success)
             {
-                _currentTitle = Path.GetFileNameWithoutExtension(destinationMatch.Groups[1].Value.Trim().Trim('"'));
-                ReportCurrentItem();
+                _currentTitle = Path.GetFileNameWithoutExtension(destinationMatch.Groups["path"].Value.Trim().Trim('"'));
+                var stage = destinationMatch.Groups["stage"].Value.Equals("ExtractAudio", StringComparison.OrdinalIgnoreCase)
+                    ? DownloadStage.Converting
+                    : DownloadStage.Downloading;
+                ReportCurrentItem(stage);
             }
 
             if (line.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase))
@@ -88,14 +92,14 @@ internal sealed class YtDlpProgressReporter(
                         DownloadStage.Downloading,
                         overallPercent,
                         $"Baixando item {_currentItem}/{total} — {CurrentTitle()} ({boundedPercent}%). " +
-                        $"Itens carregados: {_loadedItems}/{total}."));
+                        $"Concluídos: {_loadedItems}/{total}."));
                 }
                 else
                 {
                     progress.Report(new DownloadStatus(
                         DownloadStage.Downloading,
                         boundedPercent,
-                        $"Baixando mídia ({boundedPercent}%)…"));
+                        $"Baixando {CurrentTitle()} ({boundedPercent}%)…"));
                 }
             }
 
@@ -116,24 +120,25 @@ internal sealed class YtDlpProgressReporter(
         lock (_gate)
         {
             _loadedItems = loadedItems;
-            var message = _totalItems is { } total
-                ? $"Download recebido: {loadedItems}/{total} itens. Preparando a conversão…"
-                : $"Download recebido: {loadedItems} item(ns). Preparando a conversão…";
-            progress.Report(new DownloadStatus(DownloadStage.Converting, Message: message));
+            var totalSuffix = _totalItems is { } total ? $"/{total}" : string.Empty;
+            var message = format == DownloadFormat.Mp3
+                ? $"Downloads concluídos: {loadedItems}{totalSuffix}. Finalizando os arquivos…"
+                : $"Download recebido: {loadedItems}{totalSuffix} itens. Preparando a conversão…";
+            progress.Report(new DownloadStatus(
+                format == DownloadFormat.Mp3 ? DownloadStage.Downloading : DownloadStage.Converting,
+                Message: message));
         }
     }
 
-    private void ReportCurrentItem()
+    private void ReportCurrentItem(DownloadStage stage = DownloadStage.Downloading)
     {
-        if (_currentItem <= 0 || _totalItems is null)
-            return;
-
-        var stage = format == DownloadFormat.Mp3 ? DownloadStage.Converting : DownloadStage.Downloading;
-        var process = format == DownloadFormat.Mp3 ? "Preparando áudio" : "Baixando vídeo";
+        var itemLabel = _currentItem > 0 && _totalItems is { } total
+            ? $"item {_currentItem}/{total}"
+            : "mídia";
         progress.Report(new DownloadStatus(
             stage,
-            Message: $"{process} {_currentItem}/{_totalItems} — {CurrentTitle()}… " +
-                     $"Itens carregados: {_loadedItems}/{_totalItems}."));
+            Message: $"Baixando {itemLabel} — {CurrentTitle()}… " +
+                     (_totalItems is { } totalItems ? $"Concluídos: {_loadedItems}/{totalItems}." : string.Empty)));
     }
 
     private string CurrentTitle() =>

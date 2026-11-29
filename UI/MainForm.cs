@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using MP3LocalDownloader.Models;
@@ -502,6 +503,37 @@ public sealed class MainForm : Form
         SavePreferences();
 
         var progress = new Progress<DownloadStatus>(UpdateStatus);
+        var recordedHistoryPaths = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var recordedFailures = new ConcurrentDictionary<DownloadFailure, byte>();
+
+        async Task RecordCompletedFileAsync(DownloadResult result)
+        {
+            try
+            {
+                await _historyStore.AddAsync([result], CancellationToken.None);
+                recordedHistoryPaths.TryAdd(result.FilePath, 0);
+                ScheduleTabRefresh(_historyTab, RefreshHistoryAsync);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The completed batch retries history entries that could not be saved here.
+            }
+        }
+
+        async Task RecordFailureAsync(DownloadFailure failure)
+        {
+            try
+            {
+                await _failureStore.AddAsync([failure], CancellationToken.None);
+                recordedFailures.TryAdd(failure, 0);
+                ScheduleTabRefresh(_failuresTab, RefreshFailuresAsync);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The completed batch retries failures that could not be saved here.
+            }
+        }
+
         try
         {
             UpdateStatus(new DownloadStatus(DownloadStage.Analyzing, Message: "Verificando ferramentas e preparando a solicitação…"));
@@ -517,11 +549,17 @@ public sealed class MainForm : Form
                     format == DownloadFormat.Mp4 ? qualityValue : _preferredVideoHeight),
                 tools,
                 progress,
-                _operationCancellation.Token);
+                _operationCancellation.Token,
+                RecordCompletedFileAsync,
+                RecordFailureAsync);
             var results = batch.Files;
+            var historyEntriesToSave = results
+                .Where(result => !recordedHistoryPaths.ContainsKey(result.FilePath))
+                .ToArray();
             try
             {
-                await _historyStore.AddAsync(results, CancellationToken.None);
+                if (historyEntriesToSave.Length > 0)
+                    await _historyStore.AddAsync(historyEntriesToSave, CancellationToken.None);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -531,9 +569,12 @@ public sealed class MainForm : Form
             {
                 try
                 {
-                    await _failureStore.AddAsync(batch.Failures, CancellationToken.None);
-                    if (_tabs.SelectedTab == _failuresTab)
-                        await RefreshFailuresAsync();
+                    var failuresToSave = batch.Failures
+                        .Where(failure => !recordedFailures.ContainsKey(failure))
+                        .ToArray();
+                    if (failuresToSave.Length > 0)
+                        await _failureStore.AddAsync(failuresToSave, CancellationToken.None);
+                    await RefreshFailuresAsyncIfSelectedAsync();
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -575,10 +616,13 @@ public sealed class MainForm : Form
                 var failures = ex is DownloadFailedException { Failures.Count: > 0 } downloadException
                     ? downloadException.Failures
                     : [new DownloadFailure(failureTitle, DownloadService.CleanError(ex.Message), SelectedFormat, DateTimeOffset.Now)];
-                await _failureStore.AddAsync(failures, CancellationToken.None);
+                var failuresToSave = failures
+                    .Where(failure => !recordedFailures.ContainsKey(failure))
+                    .ToArray();
+                if (failuresToSave.Length > 0)
+                    await _failureStore.AddAsync(failuresToSave, CancellationToken.None);
                 failureRecorded = true;
-                if (_tabs.SelectedTab == _failuresTab)
-                    await RefreshFailuresAsync();
+                await RefreshFailuresAsyncIfSelectedAsync();
             }
             catch (Exception storageException) when (storageException is IOException or UnauthorizedAccessException)
             {
@@ -809,6 +853,28 @@ public sealed class MainForm : Form
             _clearHistoryButton.Enabled = false;
             ShowError("Não foi possível ler o histórico local.");
         }
+    }
+
+    private Task RefreshHistoryAsyncIfSelectedAsync() =>
+        _tabs.SelectedTab == _historyTab ? RefreshHistoryAsync() : Task.CompletedTask;
+
+    private Task RefreshFailuresAsyncIfSelectedAsync() =>
+        _tabs.SelectedTab == _failuresTab ? RefreshFailuresAsync() : Task.CompletedTask;
+
+    private void ScheduleTabRefresh(TabPage tab, Func<Task> refresh)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated)
+            return;
+
+        try
+        {
+            BeginInvoke(new Action(async () =>
+            {
+                if (_tabs.SelectedTab == tab)
+                    await refresh();
+            }));
+        }
+        catch (InvalidOperationException) when (IsDisposed || Disposing) { }
     }
 
     private void OpenSelectedDownload()

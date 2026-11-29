@@ -44,7 +44,7 @@ Ao executar a partir do projeto, o aplicativo procura as quatro ferramentas na p
 2. Escolha uma pasta existente com permissão de gravação.
 3. Selecione **MP3** ou **MP4** e escolha o bitrate do áudio ou a resolução máxima do vídeo.
 4. Clique em **Baixar**. Para uma playlist ou mix do YouTube, todos os itens disponíveis são baixados sequencialmente para uma pasta com o nome da lista. Links individuais vão para a pasta `Downloads` dentro do destino.
-5. A barra de status mostra a etapa atual, o tempo decorrido e, quando a origem fornece essa informação, o item atual e o total da playlist. Depois consulte **Downloads feitos** ou **Downloads não concluídos**; nesta última aba, cada falha aparece com um motivo resumido.
+5. A barra de status mostra a etapa atual, o tempo decorrido e, quando a origem fornece essa informação, a faixa atual e o total da playlist. As abas **Downloads feitos** e **Downloads não concluídos** são atualizadas conforme cada faixa termina ou falha; nesta última, cada falha aparece com um motivo resumido.
 
 Opções de qualidade:
 

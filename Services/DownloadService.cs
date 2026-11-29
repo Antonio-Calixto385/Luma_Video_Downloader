@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using MP3LocalDownloader.Models;
 
@@ -17,7 +18,9 @@ public sealed class DownloadService
         DownloadRequest request,
         ToolPaths tools,
         IProgress<DownloadStatus> progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<DownloadResult, Task>? onFileCompleted = null,
+        Func<DownloadFailure, Task>? onItemFailed = null)
     {
         ValidateRequest(request);
         var destination = Path.GetFullPath(request.Destination);
@@ -30,6 +33,36 @@ public sealed class DownloadService
             progress.Report(new DownloadStatus(DownloadStage.Analyzing, Message: "Analisando o link e a playlist…"));
             var messages = new ConcurrentQueue<string>();
             var progressReporter = new YtDlpProgressReporter(progress, request.Url, request.Format);
+            var completedResults = new ConcurrentQueue<DownloadResult>();
+            var completedPaths = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            var completedSourcePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var reportedFailures = new HashSet<DownloadFailure>();
+
+            async Task ReportFailureAsync(DownloadFailure failure)
+            {
+                if (reportedFailures.Add(failure) && onItemFailed is not null)
+                    await onItemFailed(failure);
+            }
+
+            async Task HandleYtDlpLineAsync(string line)
+            {
+                foreach (var failure in progressReporter.Failures)
+                    await ReportFailureAsync(failure);
+
+                if (request.Format != DownloadFormat.Mp3 ||
+                    !TryResolveCompletedMp3Path(line, workDirectory, completedSourcePaths, out var completedPath))
+                    return;
+
+                completedSourcePaths.Add(completedPath);
+                var result = CommitFiles([completedPath], workDirectory, destination, request, cancellationToken).FirstOrDefault();
+                if (result is null || !completedPaths.TryAdd(result.FilePath, 0))
+                    return;
+
+                completedResults.Enqueue(result);
+                if (onFileCompleted is not null)
+                    await onFileCompleted(result);
+            }
+
             var arguments = BuildYtDlpArguments(request, tools);
             var ytDlpResult = await RunProcessAsync(
                 tools.YtDlp,
@@ -40,13 +73,18 @@ public sealed class DownloadService
                     messages.Enqueue(line);
                     progressReporter.ReportLine(line);
                 },
-                cancellationToken);
+                cancellationToken,
+                HandleYtDlpLineAsync);
 
             cancellationToken.ThrowIfCancellationRequested();
             var failures = progressReporter.Failures.ToList();
             var wasPartial = ytDlpResult.ExitCode != 0 || failures.Count > 0;
             if (wasPartial && failures.Count == 0)
-                failures.Add(new DownloadFailure("Playlist ou mídia", MakeYtDlpFailure(ytDlpResult, messages).Message, request.Format, DateTimeOffset.Now));
+            {
+                var failure = new DownloadFailure("Playlist ou mídia", MakeYtDlpFailure(ytDlpResult, messages).Message, request.Format, DateTimeOffset.Now);
+                failures.Add(failure);
+                await ReportFailureAsync(failure);
+            }
 
             IReadOnlyList<string> candidates;
             if (request.Format == DownloadFormat.Mp3)
@@ -54,8 +92,8 @@ public sealed class DownloadService
                 candidates = Directory.EnumerateFiles(workDirectory, "*.mp3", SearchOption.AllDirectories)
                     .Where(IsCompletedFile)
                     .ToArray();
-                progressReporter.ReportLoadedItems(candidates.Count);
-                if (candidates.Count == 0)
+                progressReporter.ReportLoadedItems(candidates.Count + completedResults.Count);
+                if (candidates.Count + completedResults.Count == 0)
                 {
                     if (failures.Count > 0)
                     {
@@ -64,6 +102,7 @@ public sealed class DownloadService
                             : "Nenhum item da playlist pôde ser baixado.";
                         throw new DownloadFailedException(failureMessage, failures);
                     }
+
                     if (ytDlpResult.ExitCode != 0)
                         throw MakeYtDlpFailure(ytDlpResult, messages);
                     throw new DownloadFailedException("O processo terminou, mas não foi possível confirmar arquivos MP3 concluídos.");
@@ -140,19 +179,28 @@ public sealed class DownloadService
                                 : CleanError(detail));
                         }
                         converted.Add(convertedPath);
+                        var committed = CommitFiles([convertedPath], convertedDirectory, destination, request, cancellationToken);
+                        foreach (var result in committed)
+                        {
+                            completedResults.Enqueue(result);
+                            if (onFileCompleted is not null)
+                                await onFileCompleted(result);
+                        }
                     }
                     catch (DownloadFailedException exception)
                     {
                         wasPartial = true;
-                        failures.Add(new DownloadFailure(
+                        var failure = new DownloadFailure(
                             Path.GetFileNameWithoutExtension(source),
                             exception.Message,
                             request.Format,
-                            DateTimeOffset.Now));
+                            DateTimeOffset.Now);
+                        failures.Add(failure);
+                        await ReportFailureAsync(failure);
                     }
                 }
-                candidates = converted;
-                if (candidates.Count == 0)
+                candidates = [];
+                if (converted.Count == 0)
                 {
                     if (ytDlpResult.ExitCode != 0)
                         throw MakeYtDlpFailure(ytDlpResult, messages);
@@ -168,13 +216,15 @@ public sealed class DownloadService
             var candidateRoot = request.Format == DownloadFormat.Mp4
                 ? Path.Combine(workDirectory, "converted")
                 : workDirectory;
-            var results = CommitFiles(candidates, candidateRoot, destination, request, cancellationToken);
-            if (results.Count == 0)
+            var results = completedResults
+                .Concat(CommitFiles(candidates, candidateRoot, destination, request, cancellationToken))
+                .ToArray();
+            if (results.Length == 0)
                 throw new DownloadFailedException("Todos os arquivos já existem no destino. Nenhum arquivo foi substituído.");
 
             var message = wasPartial
-                ? $"Concluído parcialmente: {results.Count} arquivos. Alguns itens não puderam ser processados."
-                : results.Count == 1 ? "Download concluído." : $"Concluído: {results.Count} arquivos salvos.";
+                ? $"Concluído parcialmente: {results.Length} arquivos. Alguns itens não puderam ser processados."
+                : results.Length == 1 ? "Download concluído." : $"Concluído: {results.Length} arquivos salvos.";
             progress.Report(new DownloadStatus(DownloadStage.Completed, 100, message));
             return new DownloadBatchResult(results, wasPartial, failures);
         }
@@ -211,6 +261,7 @@ public sealed class DownloadService
             "--windows-filenames",
             "--newline",
             "--no-color",
+            "--encoding", "utf-8",
             "--ignore-errors",
             "--no-overwrites",
             "--socket-timeout", "30",
@@ -294,7 +345,8 @@ public sealed class DownloadService
         string workingDirectory,
         IEnumerable<string> arguments,
         Action<string>? onLine,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<string, Task>? onLineAsync = null)
     {
         using var process = new Process
         {
@@ -305,6 +357,8 @@ public sealed class DownloadService
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
                 CreateNoWindow = true
             }
         };
@@ -317,8 +371,9 @@ public sealed class DownloadService
         {
             if (!process.Start())
                 throw new DownloadFailedException($"Não foi possível iniciar {Path.GetFileName(executable)}.");
-            var stdoutTask = ReadLinesAsync(process.StandardOutput, stdout, onLine);
-            var stderrTask = ReadLinesAsync(process.StandardError, stderr, onLine);
+            using var lineGate = new SemaphoreSlim(1, 1);
+            var stdoutTask = ReadLinesAsync(process.StandardOutput, stdout, onLine, onLineAsync, lineGate);
+            var stderrTask = ReadLinesAsync(process.StandardError, stderr, onLine, onLineAsync, lineGate);
             await process.WaitForExitAsync(cancellationToken);
             await Task.WhenAll(stdoutTask, stderrTask);
             return new ProcessResult(process.ExitCode, string.Join(Environment.NewLine, stdout), string.Join(Environment.NewLine, stderr));
@@ -331,12 +386,30 @@ public sealed class DownloadService
         }
     }
 
-    private static async Task ReadLinesAsync(StreamReader reader, ConcurrentQueue<string> lines, Action<string>? onLine)
+    private static async Task ReadLinesAsync(
+        StreamReader reader,
+        ConcurrentQueue<string> lines,
+        Action<string>? onLine,
+        Func<string, Task>? onLineAsync,
+        SemaphoreSlim lineGate)
     {
         while (await reader.ReadLineAsync() is { } line)
         {
             lines.Enqueue(line);
-            onLine?.Invoke(line);
+            if (onLine is null && onLineAsync is null)
+                continue;
+
+            await lineGate.WaitAsync();
+            try
+            {
+                onLine?.Invoke(line);
+                if (onLineAsync is not null)
+                    await onLineAsync(line);
+            }
+            finally
+            {
+                lineGate.Release();
+            }
         }
     }
 
@@ -345,6 +418,49 @@ public sealed class DownloadService
         try { return File.Exists(path) && new FileInfo(path).Length > 0; }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static bool TryResolveCompletedMp3Path(
+        string line,
+        string workDirectory,
+        HashSet<string> completedSourcePaths,
+        out string path)
+    {
+        path = string.Empty;
+        var candidate = line.Trim().Trim('"');
+        if (candidate.Length == 0 || candidate.StartsWith("[", StringComparison.Ordinal))
+            return false;
+
+        try
+        {
+            var fullPath = Path.GetFullPath(Path.IsPathRooted(candidate)
+                ? candidate
+                : Path.Combine(workDirectory, candidate));
+            if (IsWithinDirectory(fullPath, workDirectory) &&
+                string.Equals(Path.GetExtension(fullPath), ".mp3", StringComparison.OrdinalIgnoreCase) &&
+                IsCompletedFile(fullPath))
+            {
+                path = fullPath;
+                return true;
+            }
+        }
+        catch (ArgumentException) { return false; }
+        catch (NotSupportedException) { return false; }
+        catch (PathTooLongException) { return false; }
+
+        if (!string.Equals(Path.GetExtension(candidate), ".mp3", StringComparison.OrdinalIgnoreCase) ||
+            !candidate.Contains(Path.DirectorySeparatorChar) && !candidate.Contains(Path.AltDirectorySeparatorChar))
+            return false;
+
+        var availableFiles = Directory.EnumerateFiles(workDirectory, "*.mp3", SearchOption.AllDirectories)
+            .Where(file => !completedSourcePaths.Contains(file) && IsCompletedFile(file))
+            .ToArray();
+        var fileName = Path.GetFileName(candidate);
+        path = availableFiles.FirstOrDefault(file =>
+            string.Equals(Path.GetFileName(file), fileName, StringComparison.OrdinalIgnoreCase))
+            ?? availableFiles.OrderBy(File.GetLastWriteTimeUtc).FirstOrDefault()
+            ?? string.Empty;
+        return path.Length > 0;
     }
 
     private static bool IsWithinDirectory(string filePath, string directory)
