@@ -1,3 +1,5 @@
+param([switch]$RefreshTools)
+
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $setupProject = Join-Path $projectRoot "Setup\MP3LocalDownloader.Setup.csproj"
@@ -22,13 +24,14 @@ if (Test-Path -LiteralPath (Join-Path $dotnetRoot "dotnet.exe")) {
 }
 
 try {
+    New-Item -ItemType Directory -Force (Join-Path $projectRoot "artifacts") | Out-Null
     $legacyExecutable = Join-Path $portableOutput "MP3LocalDownloader.exe"
     if (Test-Path -LiteralPath $legacyExecutable) {
         Remove-Item -LiteralPath $legacyExecutable -Force
     }
 
     $cachedTools = $null
-    if (Test-Path -LiteralPath $toolCache) {
+    if (-not $RefreshTools -and (Test-Path -LiteralPath $toolCache)) {
         foreach ($candidate in (Get-ChildItem -LiteralPath $toolCache -Directory | Sort-Object LastWriteTimeUtc -Descending)) {
             $candidateTools = Join-Path $candidate.FullName "tools"
             $containsAllTools = $true
@@ -130,12 +133,22 @@ try {
     }
     catch {
         $fallbackOutput = Join-Path $projectRoot "artifacts\portable-update-$buildId"
+        $allowedBuildRoot = [System.IO.Path]::GetFullPath((Join-Path $projectRoot "artifacts")) + [System.IO.Path]::DirectorySeparatorChar
+        if (-not [System.IO.Path]::GetFullPath($portableBuildOutput).StartsWith($allowedBuildRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            -not [System.IO.Path]::GetFullPath($fallbackOutput).StartsWith($allowedBuildRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Movimentação recusada fora da pasta artifacts."
+        }
         Move-Item -LiteralPath $portableBuildOutput -Destination $fallbackOutput
         Write-Warning "O executável portátil anterior está em uso. A nova versão foi salva em: $(Join-Path $fallbackOutput 'LumaVideoDownloader.exe'). Feche o aplicativo e execute novamente o script para atualizar o caminho padrão."
     }
 }
 finally {
     foreach ($path in @($setupOutput, $toolsStage, $portableBuildOutput)) {
+        $resolvedBuildPath = [System.IO.Path]::GetFullPath($path)
+        $allowedBuildRoot = [System.IO.Path]::GetFullPath((Join-Path $projectRoot "artifacts")) + [System.IO.Path]::DirectorySeparatorChar
+        if (-not $resolvedBuildPath.StartsWith($allowedBuildRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Limpeza recusada fora da pasta artifacts: $resolvedBuildPath"
+        }
         if (Test-Path -LiteralPath $path) {
             Remove-Item -LiteralPath $path -Recurse -Force
         }

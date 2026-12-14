@@ -11,7 +11,8 @@ public sealed record DownloadRequest(
     string Destination,
     DownloadFormat Format,
     int BitrateKbps,
-    int VideoHeight = 720);
+    int VideoHeight = 720,
+    bool DownloadPlaylist = true);
 
 public sealed record DownloadResult(
     string Title,
@@ -30,4 +31,7 @@ public sealed record DownloadFailure(
 public sealed record DownloadBatchResult(
     IReadOnlyList<DownloadResult> Files,
     bool WasPartial,
-    IReadOnlyList<DownloadFailure> Failures);
+    IReadOnlyList<DownloadFailure> Failures)
+{
+    public IReadOnlyList<string> ExistingFiles { get; init; } = [];
+}

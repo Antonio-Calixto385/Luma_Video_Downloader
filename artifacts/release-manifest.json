@@ -1,0 +1,29 @@
+﻿{
+    "version":  "1.0.2",
+    "tools":  {
+                  "yt_dlp":  "2026.12.12",
+                  "deno":  "2.9.9",
+                  "ffmpeg":  "9.1"
+              },
+    "files":  [
+                  {
+                      "path":  "artifacts/portable/LumaVideoDownloader.exe",
+                      "bytes":  199496555,
+                      "sha256":  "133cd66a1ab47e42c7e6d7e8823ddcc7c5565b67f800fa46db01f4da96f65301",
+                      "version":  "1.0.2+32af536794262403bc221aee034a3d1135dce9f5"
+                  },
+                  {
+                      "path":  "artifacts/installer/LumaVideoDownloader-Setup.exe",
+                      "bytes":  98344847,
+                      "sha256":  "cfe4c622821eb164ab385cc81ba507438686fbeea7eb70d16beaa7031b7e9a67",
+                      "version":  "1.0.2+32af536794262403bc221aee034a3d1135dce9f5"
+                  }
+              ],
+    "validation":  [
+                       "Smoke tests completos, incluindo playlist com duas faixas usando yt-dlp e FFmpeg reais por HTTP local",
+                       "Playlist inteira por padrão em links de vídeo, curtos e com índice; opção de vídeo individual",
+                       "Metadados dos dois primeiros itens da playlist do YouTube fornecida pelo usuário",
+                       "Portable --check-bundle",
+                       "Setup --check-package"
+                   ]
+}

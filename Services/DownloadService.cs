@@ -1,14 +1,14 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Globalization;
 using System.Text;
-using System.Text.RegularExpressions;
+using System.Text.Json;
 using MP3LocalDownloader.Models;
 
 namespace MP3LocalDownloader.Services;
 
 public sealed class DownloadService
 {
+    internal const string CompletedFilePrefix = "LUMA_FILE:";
     private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".mkv", ".webm", ".mp4", ".m4v", ".mov", ".avi", ".flv", ".ts", ".mpg", ".mpeg", ".3gp"
@@ -36,6 +36,7 @@ public sealed class DownloadService
             var completedResults = new ConcurrentQueue<DownloadResult>();
             var completedPaths = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
             var completedSourcePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var existingPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var reportedFailures = new HashSet<DownloadFailure>();
 
             async Task ReportFailureAsync(DownloadFailure failure)
@@ -50,11 +51,11 @@ public sealed class DownloadService
                     await ReportFailureAsync(failure);
 
                 if (request.Format != DownloadFormat.Mp3 ||
-                    !TryResolveCompletedMp3Path(line, workDirectory, completedSourcePaths, out var completedPath))
+                    !TryResolveCompletedMp3Path(line, workDirectory, out var completedPath) ||
+                    !completedSourcePaths.Add(completedPath))
                     return;
 
-                completedSourcePaths.Add(completedPath);
-                var result = CommitFiles([completedPath], workDirectory, destination, request, cancellationToken).FirstOrDefault();
+                var result = CommitFiles([completedPath], workDirectory, destination, request, existingPaths, cancellationToken).FirstOrDefault();
                 if (result is null || !completedPaths.TryAdd(result.FilePath, 0))
                     return;
 
@@ -93,7 +94,7 @@ public sealed class DownloadService
                     .Where(IsCompletedFile)
                     .ToArray();
                 progressReporter.ReportLoadedItems(candidates.Count + completedResults.Count);
-                if (candidates.Count + completedResults.Count == 0)
+                if (candidates.Count + completedResults.Count + existingPaths.Count == 0)
                 {
                     if (failures.Count > 0)
                     {
@@ -179,7 +180,7 @@ public sealed class DownloadService
                                 : CleanError(detail));
                         }
                         converted.Add(convertedPath);
-                        var committed = CommitFiles([convertedPath], convertedDirectory, destination, request, cancellationToken);
+                        var committed = CommitFiles([convertedPath], convertedDirectory, destination, request, existingPaths, cancellationToken);
                         foreach (var result in committed)
                         {
                             completedResults.Enqueue(result);
@@ -217,16 +218,19 @@ public sealed class DownloadService
                 ? Path.Combine(workDirectory, "converted")
                 : workDirectory;
             var results = completedResults
-                .Concat(CommitFiles(candidates, candidateRoot, destination, request, cancellationToken))
+                .Concat(CommitFiles(candidates, candidateRoot, destination, request, existingPaths, cancellationToken))
                 .ToArray();
-            if (results.Length == 0)
-                throw new DownloadFailedException("Todos os arquivos já existem no destino. Nenhum arquivo foi substituído.");
+            if (results.Length == 0 && existingPaths.Count == 0)
+                throw new DownloadFailedException("Nenhum arquivo concluído foi confirmado no destino.", failures);
 
             var message = wasPartial
                 ? $"Concluído parcialmente: {results.Length} arquivos. Alguns itens não puderam ser processados."
+                : results.Length == 0 ? $"Já baixado: {existingPaths.Count} arquivo(s) encontrado(s) no destino."
                 : results.Length == 1 ? "Download concluído." : $"Concluído: {results.Length} arquivos salvos.";
+            if (results.Length > 0 && existingPaths.Count > 0)
+                message += $" {existingPaths.Count} arquivo(s) já existente(s) preservado(s).";
             progress.Report(new DownloadStatus(DownloadStage.Completed, 100, message));
-            return new DownloadBatchResult(results, wasPartial, failures);
+            return new DownloadBatchResult(results, wasPartial, failures) { ExistingFiles = existingPaths.ToArray() };
         }
         catch (OperationCanceledException)
         {
@@ -257,9 +261,10 @@ public sealed class DownloadService
         var arguments = new List<string>
         {
             "--ignore-config",
-            "--yes-playlist",
             "--windows-filenames",
             "--newline",
+            "--no-quiet",
+            "--progress",
             "--no-color",
             "--encoding", "utf-8",
             "--ignore-errors",
@@ -269,10 +274,24 @@ public sealed class DownloadService
             "--fragment-retries", "3",
             "--extractor-retries", "3",
             "--ffmpeg-location", tools.Directory,
-            "--js-runtimes", $"deno:{tools.Deno}",
-            "--output", "%(playlist|Downloads)s/%(playlist_index&{} - |)s%(title)s [%(id)s].%(ext)s",
-            "--print", "after_move:filepath"
+            "--js-runtimes", $"deno:{tools.Deno}"
         };
+
+        var playlistId = GetQueryParameter(request.Url, "list");
+        var hasVideoId = GetQueryParameter(request.Url, "v") is not null ||
+                         string.Equals(request.Url.Host, "youtu.be", StringComparison.OrdinalIgnoreCase) &&
+                         request.Url.AbsolutePath.Trim('/').Length > 0;
+        var isPlaylist = !string.IsNullOrWhiteSpace(playlistId) && (request.DownloadPlaylist || !hasVideoId);
+        var isSingleVideo = hasVideoId && !isPlaylist;
+        var outputTemplate = isSingleVideo
+            ? "%(title)s [%(id)s].%(ext)s"
+            : "%(playlist|.)s/%(playlist_index&{} - |)s%(title)s [%(id)s].%(ext)s";
+        arguments.AddRange(["--output", outputTemplate, "--print", $"after_move:{CompletedFilePrefix}%(filepath)j"]);
+
+        if (isPlaylist)
+            arguments.Add("--yes-playlist");
+        else if (hasVideoId)
+            arguments.Add("--no-playlist");
 
         if (request.Format == DownloadFormat.Mp3)
         {
@@ -280,17 +299,30 @@ public sealed class DownloadService
         }
         else
         {
-            arguments.AddRange(["--format", "bestvideo+bestaudio/best", "--merge-output-format", "mkv"]);
+            arguments.AddRange([
+                "--format",
+                $"bestvideo[height<={request.VideoHeight}]+bestaudio/best[height<={request.VideoHeight}]",
+                "--merge-output-format", "mkv"
+            ]);
         }
         arguments.Add(request.Url.AbsoluteUri);
         return [.. arguments];
     }
+
+    private static string? GetQueryParameter(Uri url, string parameterName) =>
+        url.Query.TrimStart('?')
+            .Split('&', StringSplitOptions.RemoveEmptyEntries)
+            .Select(parameter => parameter.Split('=', 2))
+            .Where(parts => string.Equals(Uri.UnescapeDataString(parts[0]), parameterName, StringComparison.OrdinalIgnoreCase))
+            .Select(parts => parts.Length > 1 ? Uri.UnescapeDataString(parts[1]) : string.Empty)
+            .FirstOrDefault();
 
     private static IReadOnlyList<DownloadResult> CommitFiles(
         IReadOnlyList<string> candidates,
         string workDirectory,
         string destination,
         DownloadRequest request,
+        ISet<string> existingPaths,
         CancellationToken cancellationToken)
     {
         var results = new List<DownloadResult>();
@@ -307,7 +339,10 @@ public sealed class DownloadService
 
                 Directory.CreateDirectory(Path.GetDirectoryName(finalPath)!);
                 if (File.Exists(finalPath))
+                {
+                    existingPaths.Add(finalPath);
                     continue;
+                }
 
                 try
                 {
@@ -324,6 +359,7 @@ public sealed class DownloadService
                 catch (IOException) when (File.Exists(finalPath))
                 {
                     // Outro processo criou o arquivo após a verificação; preserve-o.
+                    existingPaths.Add(finalPath);
                 }
             }
             return results;
@@ -367,13 +403,30 @@ public sealed class DownloadService
 
         var stdout = new ConcurrentQueue<string>();
         var stderr = new ConcurrentQueue<string>();
+        using var lineGate = new SemaphoreSlim(1, 1);
+        Task stdoutTask = Task.CompletedTask;
+        Task stderrTask = Task.CompletedTask;
+
+        async Task ReadOutputAsync(StreamReader reader, ConcurrentQueue<string> lines)
+        {
+            try
+            {
+                await ReadLinesAsync(reader, lines, onLine, onLineAsync, lineGate);
+            }
+            catch
+            {
+                // A callback failure must stop the child before its output pipe fills.
+                TryKill(process);
+                throw;
+            }
+        }
+
         try
         {
             if (!process.Start())
                 throw new DownloadFailedException($"Não foi possível iniciar {Path.GetFileName(executable)}.");
-            using var lineGate = new SemaphoreSlim(1, 1);
-            var stdoutTask = ReadLinesAsync(process.StandardOutput, stdout, onLine, onLineAsync, lineGate);
-            var stderrTask = ReadLinesAsync(process.StandardError, stderr, onLine, onLineAsync, lineGate);
+            stdoutTask = ReadOutputAsync(process.StandardOutput, stdout);
+            stderrTask = ReadOutputAsync(process.StandardError, stderr);
             await process.WaitForExitAsync(cancellationToken);
             await Task.WhenAll(stdoutTask, stderrTask);
             return new ProcessResult(process.ExitCode, string.Join(Environment.NewLine, stdout), string.Join(Environment.NewLine, stderr));
@@ -382,6 +435,8 @@ public sealed class DownloadService
         {
             TryKill(process);
             await WaitForExitQuietlyAsync(process);
+            try { await Task.WhenAll(stdoutTask, stderrTask); }
+            catch { /* Preserve the original process or cancellation error. */ }
             throw;
         }
     }
@@ -420,19 +475,20 @@ public sealed class DownloadService
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    private static bool TryResolveCompletedMp3Path(
+    internal static bool TryResolveCompletedMp3Path(
         string line,
         string workDirectory,
-        HashSet<string> completedSourcePaths,
         out string path)
     {
         path = string.Empty;
-        var candidate = line.Trim().Trim('"');
-        if (candidate.Length == 0 || candidate.StartsWith("[", StringComparison.Ordinal))
+        if (!line.StartsWith(CompletedFilePrefix, StringComparison.Ordinal))
             return false;
 
         try
         {
+            var candidate = JsonSerializer.Deserialize<string>(line[CompletedFilePrefix.Length..]);
+            if (string.IsNullOrWhiteSpace(candidate))
+                return false;
             var fullPath = Path.GetFullPath(Path.IsPathRooted(candidate)
                 ? candidate
                 : Path.Combine(workDirectory, candidate));
@@ -444,23 +500,12 @@ public sealed class DownloadService
                 return true;
             }
         }
+        catch (JsonException) { return false; }
         catch (ArgumentException) { return false; }
         catch (NotSupportedException) { return false; }
         catch (PathTooLongException) { return false; }
 
-        if (!string.Equals(Path.GetExtension(candidate), ".mp3", StringComparison.OrdinalIgnoreCase) ||
-            !candidate.Contains(Path.DirectorySeparatorChar) && !candidate.Contains(Path.AltDirectorySeparatorChar))
-            return false;
-
-        var availableFiles = Directory.EnumerateFiles(workDirectory, "*.mp3", SearchOption.AllDirectories)
-            .Where(file => !completedSourcePaths.Contains(file) && IsCompletedFile(file))
-            .ToArray();
-        var fileName = Path.GetFileName(candidate);
-        path = availableFiles.FirstOrDefault(file =>
-            string.Equals(Path.GetFileName(file), fileName, StringComparison.OrdinalIgnoreCase))
-            ?? availableFiles.OrderBy(File.GetLastWriteTimeUtc).FirstOrDefault()
-            ?? string.Empty;
-        return path.Length > 0;
+        return false;
     }
 
     private static bool IsWithinDirectory(string filePath, string directory)

@@ -14,6 +14,8 @@ public sealed class MainForm : Form
     private readonly Button _browseButton = new();
     private readonly Button _downloadButton = new();
     private readonly Button _cancelButton = new();
+    private readonly Button _removeQueueButton = new();
+    private readonly Button _clearQueueButton = new();
     private readonly Button _refreshHistoryButton = new();
     private readonly Button _openHistoryButton = new();
     private readonly Button _clearHistoryButton = new();
@@ -24,6 +26,7 @@ public sealed class MainForm : Form
     private readonly Label _bitrateLabel = new();
     private readonly Label _qualityUnitLabel = new();
     private readonly CheckBox _rememberDestination = new();
+    private readonly CheckBox _downloadPlaylist = new() { Checked = true };
     private readonly Label _statusLabel = new();
     private readonly Label _resultLabel = new();
     private readonly Label _historyCountLabel = new();
@@ -31,14 +34,18 @@ public sealed class MainForm : Form
     private readonly ProgressBar _progressBar = new();
     private readonly DataGridView _historyGrid = new();
     private readonly DataGridView _failuresGrid = new();
+    private readonly DataGridView _queueGrid = new();
     private readonly DownloadService _downloadService = new();
+    private readonly SequentialTaskQueue<QueuedDownload> _downloadQueue = new();
     private readonly DownloadHistoryStore _historyStore;
     private readonly DownloadFailureStore _failureStore;
     private readonly string _applicationDirectory;
     private readonly string _settingsPath;
     private CancellationTokenSource? _operationCancellation;
+    private Task<ToolPaths>? _toolsCheckTask;
     private IReadOnlyList<HistoryGridRow> _historyRows = [];
     private IReadOnlyList<FailureGridRow> _failureRows = [];
+    private readonly List<QueueGridRow> _queueRows = [];
     private readonly System.Windows.Forms.Timer _operationTimer = new() { Interval = 1000 };
     private DateTime _operationStartedAt;
     private string _baseStatusMessage = "Aguardando…";
@@ -48,8 +55,8 @@ public sealed class MainForm : Form
     {
         _applicationDirectory = applicationDirectory ?? AppContext.BaseDirectory;
         Text = "Luma Video Downloader";
-        MinimumSize = new Size(760, 520);
-        Size = new Size(900, 620);
+        MinimumSize = new Size(760, 650);
+        Size = new Size(900, 760);
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Font;
 
@@ -77,8 +84,11 @@ public sealed class MainForm : Form
             SavePreferences();
         };
         _rememberDestination.CheckedChanged += (_, _) => SavePreferences();
-        _downloadButton.Click += async (_, _) => await StartDownloadAsync();
+        _downloadButton.Click += async (_, _) => await AddToQueueAsync();
         _cancelButton.Click += (_, _) => _operationCancellation?.Cancel();
+        _removeQueueButton.Click += (_, _) => RemoveSelectedQueuedDownload();
+        _clearQueueButton.Click += (_, _) => ClearPendingDownloads();
+        _queueGrid.SelectionChanged += (_, _) => UpdateQueueActions();
         _browseButton.Click += (_, _) => ChooseDestination();
         _refreshHistoryButton.Click += async (_, _) => await RefreshHistoryAsync();
         _openHistoryButton.Click += (_, _) => OpenSelectedDownload();
@@ -87,7 +97,25 @@ public sealed class MainForm : Form
         _refreshFailuresButton.Click += async (_, _) => await RefreshFailuresAsync();
         _clearFailuresButton.Click += async (_, _) => await ClearFailuresAsync();
         _operationTimer.Tick += (_, _) => RefreshElapsedStatus();
-        FormClosed += (_, _) => _operationTimer.Dispose();
+        var closeAfterQueueStops = false;
+        FormClosing += async (_, eventArgs) =>
+        {
+            if (closeAfterQueueStops || !_downloadQueue.IsRunning)
+                return;
+
+            eventArgs.Cancel = true;
+            _downloadQueue.ClearPending();
+            _operationCancellation?.Cancel();
+            while (_downloadQueue.IsRunning)
+                await Task.Delay(50);
+
+            closeAfterQueueStops = true;
+            Close();
+        };
+        FormClosed += (_, _) =>
+        {
+            _operationTimer.Dispose();
+        };
         _tabs.SelectedIndexChanged += async (_, _) =>
         {
             if (_tabs.SelectedTab == _historyTab)
@@ -189,20 +217,22 @@ public sealed class MainForm : Form
             Dock = DockStyle.Fill,
             Padding = new Padding(24),
             ColumnCount = 3,
-            RowCount = 11
+            RowCount = 12
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 145));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         var title = new Label
@@ -280,15 +310,20 @@ public sealed class MainForm : Form
 
         _rememberDestination.Text = "Salvar preferência de pasta";
         _rememberDestination.AutoSize = true;
-        root.Controls.Add(_rememberDestination, 1, 5);
-        root.SetColumnSpan(_rememberDestination, 2);
+        _downloadPlaylist.Text = "Baixar playlist inteira";
+        _downloadPlaylist.AutoSize = true;
+        var options = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        options.Controls.Add(_downloadPlaylist);
+        options.Controls.Add(_rememberDestination);
+        root.Controls.Add(options, 1, 5);
+        root.SetColumnSpan(options, 2);
 
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
-        _downloadButton.Text = "Baixar";
-        _downloadButton.Width = 130;
+        _downloadButton.Text = "Adicionar à fila";
+        _downloadButton.Width = 145;
         _downloadButton.Height = 34;
-        _cancelButton.Text = "Cancelar";
-        _cancelButton.Width = 105;
+        _cancelButton.Text = "Cancelar atual";
+        _cancelButton.Width = 120;
         _cancelButton.Height = 34;
         _cancelButton.Enabled = false;
         actions.Controls.Add(_downloadButton);
@@ -315,6 +350,68 @@ public sealed class MainForm : Form
         _resultLabel.TextAlign = ContentAlignment.MiddleLeft;
         root.Controls.Add(_resultLabel, 1, 9);
         root.SetColumnSpan(_resultLabel, 2);
+
+        var queueToolbar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Padding = new Padding(0, 2, 0, 0)
+        };
+        var queueLabel = new Label
+        {
+            Text = "Fila de downloads",
+            AutoSize = true,
+            Padding = new Padding(0, 8, 12, 0)
+        };
+        queueToolbar.Controls.Add(queueLabel);
+        _removeQueueButton.Text = "Remover selecionado";
+        _removeQueueButton.Width = 145;
+        _removeQueueButton.Enabled = false;
+        queueToolbar.Controls.Add(_removeQueueButton);
+        _clearQueueButton.Text = "Limpar pendentes";
+        _clearQueueButton.Width = 125;
+        _clearQueueButton.Enabled = false;
+        queueToolbar.Controls.Add(_clearQueueButton);
+        root.Controls.Add(queueToolbar, 0, 10);
+        root.SetColumnSpan(queueToolbar, 3);
+
+        _queueGrid.Dock = DockStyle.Fill;
+        _queueGrid.ReadOnly = true;
+        _queueGrid.AllowUserToAddRows = false;
+        _queueGrid.AllowUserToDeleteRows = false;
+        _queueGrid.AllowUserToResizeRows = false;
+        _queueGrid.MultiSelect = false;
+        _queueGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+        _queueGrid.AutoGenerateColumns = false;
+        _queueGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        _queueGrid.RowHeadersVisible = false;
+        _queueGrid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            DataPropertyName = nameof(QueueGridRow.Link),
+            HeaderText = "Link",
+            FillWeight = 42
+        });
+        _queueGrid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            DataPropertyName = nameof(QueueGridRow.Format),
+            HeaderText = "Formato",
+            FillWeight = 14
+        });
+        _queueGrid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            DataPropertyName = nameof(QueueGridRow.Content),
+            HeaderText = "Conteúdo",
+            FillWeight = 22
+        });
+        _queueGrid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            DataPropertyName = nameof(QueueGridRow.Status),
+            HeaderText = "Status",
+            FillWeight = 22
+        });
+        root.Controls.Add(_queueGrid, 0, 11);
+        root.SetColumnSpan(_queueGrid, 3);
 
         _downloadTab.Controls.Add(root);
     }
@@ -468,7 +565,7 @@ public sealed class MainForm : Form
         TextAlign = ContentAlignment.MiddleLeft
     };
 
-    private async Task StartDownloadAsync()
+    private async Task AddToQueueAsync()
     {
         if (!Uri.TryCreate(_urlBox.Text.Trim(), UriKind.Absolute, out var url) ||
             (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps))
@@ -496,11 +593,42 @@ public sealed class MainForm : Form
             return;
         }
 
+        var format = SelectedFormat;
+        var qualityValue = GetSelectedQualityValue();
+        var request = new DownloadRequest(
+            url,
+            destination,
+            format,
+            format == DownloadFormat.Mp3 ? qualityValue : 192,
+            format == DownloadFormat.Mp4 ? qualityValue : _preferredVideoHeight,
+            DownloadPlaylist: _downloadPlaylist.Checked);
+        var job = new QueuedDownload(Guid.NewGuid(), request);
+        _queueRows.Add(new QueueGridRow(job, "Na fila"));
+        RefreshQueueGrid();
+        SavePreferences();
+        _urlBox.Clear();
+
+        try
+        {
+            await _downloadQueue.Enqueue(job, ProcessQueuedDownloadAsync);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            ShowError($"Não foi possível processar o item da fila: {exception.Message}");
+        }
+    }
+
+    private async Task ProcessQueuedDownloadAsync(QueuedDownload job)
+    {
+        UpdateQueueRow(job.Id, "Baixando");
         SetBusy(true);
         _progressBar.Value = 0;
         _resultLabel.Text = string.Empty;
-        _operationCancellation = new CancellationTokenSource();
-        SavePreferences();
+        var cancellation = new CancellationTokenSource();
+        _operationCancellation = cancellation;
 
         var progress = new Progress<DownloadStatus>(UpdateStatus);
         var recordedHistoryPaths = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
@@ -537,22 +665,17 @@ public sealed class MainForm : Form
         try
         {
             UpdateStatus(new DownloadStatus(DownloadStage.Analyzing, Message: "Verificando ferramentas e preparando a solicitação…"));
-            var tools = await DependencyChecker.CheckAsync(_applicationDirectory, _operationCancellation.Token);
-            var format = SelectedFormat;
-            var qualityValue = GetSelectedQualityValue();
+            _toolsCheckTask ??= DependencyChecker.CheckAsync(_applicationDirectory, CancellationToken.None);
+            var tools = await _toolsCheckTask.WaitAsync(cancellation.Token);
             var batch = await _downloadService.DownloadAsync(
-                new DownloadRequest(
-                    url,
-                    destination,
-                    format,
-                    format == DownloadFormat.Mp3 ? qualityValue : 192,
-                    format == DownloadFormat.Mp4 ? qualityValue : _preferredVideoHeight),
+                job.Request,
                 tools,
                 progress,
-                _operationCancellation.Token,
+                cancellation.Token,
                 RecordCompletedFileAsync,
                 RecordFailureAsync);
             var results = batch.Files;
+            var onlyExistingFiles = results.Count == 0 && batch.ExistingFiles.Count > 0 && !batch.WasPartial;
             var historyEntriesToSave = results
                 .Where(result => !recordedHistoryPaths.ContainsKey(result.FilePath))
                 .ToArray();
@@ -581,21 +704,31 @@ public sealed class MainForm : Form
                     ShowError("O download foi concluído parcialmente, mas não foi possível salvar o registro dos itens que falharam.");
                 }
             }
-            _resultLabel.Text = batch.WasPartial
-                ? $"{results.Count} arquivos salvos parcialmente em {destination}. Consulte o status para detalhes."
+            _resultLabel.Text = onlyExistingFiles
+                ? $"Arquivo já presente: {batch.ExistingFiles[0]}"
+                : batch.WasPartial
+                ? $"{results.Count} arquivos salvos parcialmente em {job.Request.Destination}. Consulte o status para detalhes."
                 : results.Count == 1
                     ? results[0].FilePath
-                    : $"{results.Count} arquivos salvos em {destination}";
-            _statusLabel.Text = batch.WasPartial
+                    : $"{results.Count} arquivos salvos em {job.Request.Destination}";
+            _statusLabel.Text = onlyExistingFiles
+                ? $"Já baixado: {batch.ExistingFiles.Count} arquivo(s) preservado(s)."
+                : batch.WasPartial
                 ? $"Concluído parcialmente: {results.Count} arquivo(s). Alguns itens não puderam ser processados."
                 : $"Concluído: {results.Count} arquivo(s).";
             _baseStatusMessage = _statusLabel.Text;
+            if (results.Count > 0 && batch.ExistingFiles.Count > 0)
+            {
+                _baseStatusMessage += $" {batch.ExistingFiles.Count} arquivo(s) já existente(s) preservado(s).";
+                _statusLabel.Text = _baseStatusMessage;
+            }
             _progressBar.Value = 100;
             if (batch.Failures.Count > 0)
             {
                 _baseStatusMessage += $" {batch.Failures.Count} item(ns) com falha — veja a aba correspondente.";
                 _statusLabel.Text = _baseStatusMessage;
             }
+            UpdateQueueRow(job.Id, onlyExistingFiles ? "Já baixado" : batch.WasPartial ? "Concluído parcialmente" : "Concluído");
             if (_tabs.SelectedTab == _historyTab)
                 await RefreshHistoryAsync();
         }
@@ -603,43 +736,104 @@ public sealed class MainForm : Form
         {
             UpdateStatus(new DownloadStatus(DownloadStage.Cancelled, Message: "Cancelado pelo usuário."));
             _progressBar.Value = 0;
+            _resultLabel.Text = "O item atual foi cancelado.";
+            UpdateQueueRow(job.Id, "Cancelado");
         }
         catch (Exception ex)
         {
             UpdateStatus(new DownloadStatus(DownloadStage.Error, Message: "Falha no processo. Registrando o motivo…"));
-            var failureRecorded = false;
             try
             {
-                var failureTitle = Uri.TryCreate(_urlBox.Text.Trim(), UriKind.Absolute, out var failedUrl)
-                    ? $"Mídia de {failedUrl.Host}"
-                    : "Solicitação de download";
+                var failureTitle = $"Mídia de {job.Request.Url.Host}";
                 var failures = ex is DownloadFailedException { Failures.Count: > 0 } downloadException
                     ? downloadException.Failures
-                    : [new DownloadFailure(failureTitle, DownloadService.CleanError(ex.Message), SelectedFormat, DateTimeOffset.Now)];
+                    : [new DownloadFailure(
+                        failureTitle,
+                        DownloadService.CleanError(ex.Message),
+                        job.Request.Format,
+                        DateTimeOffset.Now)];
                 var failuresToSave = failures
                     .Where(failure => !recordedFailures.ContainsKey(failure))
                     .ToArray();
                 if (failuresToSave.Length > 0)
                     await _failureStore.AddAsync(failuresToSave, CancellationToken.None);
-                failureRecorded = true;
                 await RefreshFailuresAsyncIfSelectedAsync();
+                var reason = failures.FirstOrDefault()?.Reason ?? DownloadService.CleanError(ex.Message);
+                _resultLabel.Text = $"Falha: {reason}";
+                UpdateStatus(new DownloadStatus(DownloadStage.Error, Message: $"Falha registrada: {reason}"));
+                UpdateQueueRow(job.Id, "Falhou");
             }
             catch (Exception storageException) when (storageException is IOException or UnauthorizedAccessException)
             {
                 ShowError($"O download falhou: {ex.Message}\n\nTambém não foi possível registrar a falha: {storageException.Message}");
-            }
-            if (failureRecorded)
-            {
-                UpdateStatus(new DownloadStatus(DownloadStage.Error, Message: "Falha registrada na aba Downloads não concluídos."));
-                ShowError(ex.Message);
+                UpdateQueueRow(job.Id, "Falhou — registro indisponível");
             }
         }
         finally
         {
-            _operationCancellation.Dispose();
-            _operationCancellation = null;
+            if (ReferenceEquals(_operationCancellation, cancellation))
+                _operationCancellation = null;
+            cancellation.Dispose();
             SetBusy(false);
         }
+    }
+
+    private void RemoveSelectedQueuedDownload()
+    {
+        if (_queueGrid.SelectedRows.Count == 0 ||
+            _queueGrid.SelectedRows[0].DataBoundItem is not QueueGridRow selected ||
+            selected.Status != "Na fila")
+        {
+            return;
+        }
+
+        _downloadQueue.RemovePending(job => job.Id == selected.Job.Id);
+        _queueRows.RemoveAll(row => row.Job.Id == selected.Job.Id);
+        RefreshQueueGrid();
+    }
+
+    private void ClearPendingDownloads()
+    {
+        var removed = _downloadQueue.ClearPending();
+        if (removed.Count == 0)
+            return;
+
+        var removedIds = removed.Select(job => job.Id).ToHashSet();
+        _queueRows.RemoveAll(row => removedIds.Contains(row.Job.Id));
+        RefreshQueueGrid();
+    }
+
+    private void UpdateQueueRow(Guid jobId, string status)
+    {
+        var index = _queueRows.FindIndex(row => row.Job.Id == jobId);
+        if (index < 0)
+            return;
+
+        _queueRows[index] = _queueRows[index] with { Status = status };
+        if (status != "Na fila" && status != "Baixando")
+        {
+            var completedRows = _queueRows
+                .Where(row => row.Status != "Na fila" && row.Status != "Baixando")
+                .ToArray();
+            foreach (var oldRow in completedRows.Take(Math.Max(0, completedRows.Length - 25)))
+                _queueRows.Remove(oldRow);
+        }
+        RefreshQueueGrid();
+    }
+
+    private void RefreshQueueGrid()
+    {
+        _queueGrid.DataSource = null;
+        _queueGrid.DataSource = _queueRows.ToArray();
+        UpdateQueueActions();
+    }
+
+    private void UpdateQueueActions()
+    {
+        _clearQueueButton.Enabled = _downloadQueue.PendingCount > 0;
+        _removeQueueButton.Enabled =
+            _queueGrid.SelectedRows.Count > 0 &&
+            _queueGrid.SelectedRows[0].DataBoundItem is QueueGridRow { Status: "Na fila" };
     }
 
     private DownloadFormat SelectedFormat =>
@@ -672,7 +866,7 @@ public sealed class MainForm : Form
         _bitrateLabel.Text = format == DownloadFormat.Mp3
             ? "MP3: bitrate de áudio (64–320 kbps)"
             : "Resolução máxima (sem aumentar vídeos menores)";
-        _downloadButton.Text = format == DownloadFormat.Mp3 ? "Baixar MP3" : "Baixar MP4";
+        _downloadButton.Text = format == DownloadFormat.Mp3 ? "Adicionar MP3 à fila" : "Adicionar MP4 à fila";
     }
 
     private void UpdateStatus(DownloadStatus status)
@@ -722,14 +916,7 @@ public sealed class MainForm : Form
             RefreshElapsedStatus();
         }
 
-        _urlBox.Enabled = !busy;
-        _pasteLinkButton.Enabled = !busy;
-        _destinationBox.Enabled = !busy;
-        _browseButton.Enabled = !busy;
-        _formatBox.Enabled = !busy;
-        _bitrateBox.Enabled = !busy;
-        _rememberDestination.Enabled = !busy;
-        _downloadButton.Enabled = !busy;
+        _downloadButton.Enabled = true;
         _cancelButton.Enabled = busy;
     }
 
@@ -901,6 +1088,13 @@ public sealed class MainForm : Form
 
     private sealed record FormatChoice(string Label, DownloadFormat Value);
     private sealed record QualityChoice(string Label, int Value);
+    private sealed record QueuedDownload(Guid Id, DownloadRequest Request);
+    private sealed record QueueGridRow(QueuedDownload Job, string Status)
+    {
+        public string Link => Job.Request.Url.AbsoluteUri;
+        public string Format => Job.Request.Format.ToString().ToUpperInvariant();
+        public string Content => Job.Request.DownloadPlaylist ? "Playlist, se houver" : "Vídeo do link";
+    }
     private sealed record LocalSettings(
         bool RememberDestination,
         string? Destination,
